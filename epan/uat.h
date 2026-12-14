@@ -223,6 +223,8 @@ typedef enum _uat_text_mode_t {
     PT_TXTMOD_DISPLAY_FILTER,
     /* processed like a PT_TXTMOD_STRING, but verifies display filter */
     PT_TXTMOD_PROTO_FIELD,
+    /* processed like a PT_TXTMOD_PROTO_FIELD, but verifies a list of one or more fields separated by ',' */
+    PT_TXTMOD_PROTO_FIELD_LIST,
     /* processed like a PT_TXTMOD_STRING, but verifies protocol field name (e.g tcp.flags.syn) */
     PT_TXTMOD_BOOL
     /* Displays a checkbox for value */
@@ -475,6 +477,20 @@ bool uat_fld_chk_proto(void *record, const char *ptr, unsigned len,
  */
 WS_DLL_PUBLIC
 bool uat_fld_chk_field(void* u1, const char* strptr, unsigned len, const void* u2, const void* u3, char** err);
+
+/**
+ * @brief Checks if all field names of a list are valid.
+ *
+ * @param u1 User data pointer, not used in this function.
+ * @param strptr String to check.
+ * @param len Length of the string being checked.
+ * @param u2 User data pointer, not used in this function.
+ * @param u3 User data pointer, not used in this function.
+ * @param err Error message buffer if an error occurs.
+ * @return true if the field values are all valid, false otherwise.
+ */
+WS_DLL_PUBLIC
+bool uat_fld_chk_field_list(void* u1, const char* strptr, unsigned len, const void* u2, const void* u3, char** err);
 
 /**
  * @brief Checks if a field value is a valid decimal number.
@@ -865,6 +881,9 @@ static void basename ## _ ## field_name ## _tostr_cb(void* rec, char** out_ptr, 
 
 #define UAT_FLD_PROTO_FIELD(basename,field_name,title,desc) \
     {#field_name, title, PT_TXTMOD_PROTO_FIELD, {uat_fld_chk_field,basename ## _ ## field_name ## _set_cb,basename ## _ ## field_name ## _tostr_cb},{0,0,0},0,desc,FLDFILL}
+
+#define UAT_FLD_PROTO_FIELD_LIST(basename,fields_list,title,desc) \
+    {#fields_list, title, PT_TXTMOD_PROTO_FIELD_LIST, {uat_fld_chk_field_list,basename ## _ ## fields_list ## _set_cb,basename ## _ ## fields_list ## _tostr_cb},{0,0,0},0,desc,FLDFILL}
 
 /*
  * OID - just a CSTRING with a specific check routine

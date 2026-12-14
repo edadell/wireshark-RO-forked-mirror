@@ -38,6 +38,7 @@
 #include <ui/qt/utils/inherit_selection.h>
 #include <ui/qt/widgets/list_edit_buttons.h>
 #include <ui/qt/widgets/wireshark_file_dialog.h>
+#include <ui/qt/widgets/field_filter_edit.h>
 #include <ui/qt/main_window.h>
 
 #include "progress_frame.h"
@@ -108,6 +109,10 @@ static const char *iog_uat_defaults_[] = {
 };
 
 static char *decimal_point;
+
+/* same declarations as in io_graph_item.c */
+static const QChar DIST_SEPARATOR_HKEY = QChar(0x1F); /* separator for hashtable keys */
+static const QChar DIST_SEPARATOR_UI   = QChar(0x2C); /* ',' separator for the UI     */
 
 extern "C" {
 
@@ -222,6 +227,34 @@ static void io_graph_post_update_cb() {
 
 } // extern "C"
 
+/* Custom Class for overriding the default Uat behavior,
+ * specifically when the Y Field needs a list and not a single field.
+ */
+class IOGraphUatDelegate : public UatDelegate {
+public:
+    using UatDelegate::UatDelegate;
+
+    QWidget *createEditor(QWidget *parent, const QStyleOptionViewItem &option,
+                          const QModelIndex &index) const override
+    {
+        QWidget *editor = UatDelegate::createEditor(parent, option, index);
+        if (auto *fe = qobject_cast<FieldFilterEdit *>(editor)) {
+            if (index.column() == colYField) {
+                fe->setFieldListMode(yAxisAllowsList(index));
+            }
+        }
+        return editor;
+    }
+
+private:
+    static bool yAxisAllowsList(const QModelIndex &index)
+    {
+        QModelIndex yaxis = index.siblingAtColumn(colYAxis);
+        return ( yaxis.data(Qt::EditRole).toString() == QLatin1String("N-Shannon(Y Fields)")
+               ||yaxis.data(Qt::EditRole).toString() == QLatin1String("DISTINCT(Y Fields)") );
+    }
+};
+
 IOGraphDialog::IOGraphDialog(QWidget &parent, CaptureFile &cf, const char* type_unit_name) :
     GraphDialog(parent, cf, colColor),
     ui(new Ui::IOGraphDialog),
@@ -236,6 +269,7 @@ IOGraphDialog::IOGraphDialog(QWidget &parent, CaptureFile &cf, const char* type_
     need_retap_(false),
     auto_axes_(true),
     type_unit_name_(type_unit_name),
+    time_as_epoch_(false),
     number_ticker_(new QCPAxisTicker),
     datetime_ticker_(new QCPAxisTickerDateTime)
 {
@@ -381,6 +415,17 @@ IOGraphDialog::IOGraphDialog(QWidget &parent, CaptureFile &cf, const char* type_
     iop->setEnabled(true);
 
     tracer_ = new QCPItemTracer(iop);
+
+    /* dedicated tooltip for DISTINCT graph points */
+    dist_tip_ = new QCPItemText(ui->ioPlot);
+    dist_tip_->setLayer("overlay");
+    dist_tip_->setClipToAxisRect(false);
+    dist_tip_->setPadding(QMargins(6, 4, 6, 4));
+    dist_tip_->setBrush(QColor(255, 255, 225, 230));
+    dist_tip_->setPen(QPen(Qt::gray));
+    dist_tip_->setPositionAlignment(Qt::AlignLeft | Qt::AlignTop);
+    dist_tip_->position->setType(QCPItemPosition::ptAbsolute);
+    dist_tip_->setVisible(false);
 }
 
 void IOGraphDialog::initialize(QWidget& parent, uat_field_t* io_graph_fields, QString displayFilter, io_graph_item_unit_t value_units, QString yfield, bool is_sibling_dialog, const QVector<QString> convFilters, const QVector<QString> convNames)
@@ -465,6 +510,7 @@ void IOGraphDialog::initialize(QWidget& parent, uat_field_t* io_graph_fields, QS
     connect(iop, SIGNAL(mousePress(QMouseEvent*)), this, SLOT(graphClicked(QMouseEvent*)));
     connect(iop, SIGNAL(mouseMove(QMouseEvent*)), this, SLOT(mouseMoved(QMouseEvent*)));
     connect(iop, SIGNAL(mouseRelease(QMouseEvent*)), this, SLOT(mouseReleased(QMouseEvent*)));
+    connect(iop, &QCustomPlot::mouseDoubleClick, this, &IOGraphDialog::mouseDoubleClick);
 
     connect(iop, &QCustomPlot::beforeReplot, this, &IOGraphDialog::updateLegend);
 
@@ -1085,6 +1131,8 @@ void IOGraphDialog::updateHint()
     QCustomPlot *iop = ui->ioPlot;
     QString hint;
 
+    if (dist_tip_) dist_tip_->setVisible(false);
+
     // XXX: ElidedLabel doesn't support rich text / HTML, we
     // used to bold this error
     if (!hint_err_.isEmpty()) {
@@ -1111,6 +1159,39 @@ void IOGraphDialog::updateHint()
                 packet_num_ = (uint32_t) interval_packet;
                 msg = getHintText(packet_num_);
                 val = QStringLiteral(" = %1").arg(tracer_->position->value(), 0, 'g', 4);
+
+                /* DISTINCT tooltip */
+                if (IOGraph *iog = currentActiveGraph()) {
+                    if (iog->valueUnits() == IOG_ITEM_UNIT_CALC_DISTINCT) {
+                        guint32 total = 0;
+                        if (iog->distributionTotalPacketsFromTime(ts - nstime_to_sec(&start_time_), &total)) {
+
+                            top_list_t * top = iog->distributionTopListFromTime(ts - nstime_to_sec(&start_time_) );
+                            if(top) {
+                                QString top_as_text;
+                                for(int i=0; i<top->count; i++) {
+                                    top_as_text.append(QString((char *)top->items[i]->hkey).replace(DIST_SEPARATOR_HKEY, DIST_SEPARATOR_UI));
+                                    top_as_text.append(" : " + QString::number(top->items[i]->count) + "\n");
+                                }
+                                dist_tip_->setText(top_as_text);
+                            }
+                            else
+                                dist_tip_->setText(tr("Total packets: %1\n a\nb").arg(total));
+
+                            QPointF p = tracer_->position->pixelPosition() + QPointF(15, 15);
+
+                            // Align the tooltip
+                            double w = dist_tip_->right->pixelPosition().x() - dist_tip_->left->pixelPosition().x();
+                            double h = dist_tip_->bottom->pixelPosition().y() - dist_tip_->top->pixelPosition().y();
+                            if (p.x() + w > iop->width())  p.setX(p.x() - w - 30);
+                            if (p.y() + h > iop->height()) p.setY(p.y() - h - 30);
+
+                            dist_tip_->position->setPixelPosition(p);
+                            dist_tip_->setVisible(true);
+                        }
+                    }
+                }
+
             }
             // XXX - If Time of Day is selected, should we use ISO 8601
             // timestamps or something similar here instead of epoch time?
@@ -1322,6 +1403,31 @@ void IOGraphDialog::graphClicked(QMouseEvent *event)
         }
     }
     iop->setFocus();
+}
+
+void IOGraphDialog::mouseDoubleClick(QMouseEvent *event) {
+    if(event) {
+
+        /* Quite similarly to hint feedback, identify what data is related to this packet
+         * and open or update a Distribution dialog.
+         */
+        if (mouse_drags_) {
+            IOGraph *currentIOG = currentActiveGraph();
+            if(currentIOG && tracer_->graph()) {
+
+                /* only Distinct has an action for the double-clic, other cases are ignored */
+                if (currentIOG->valueUnits() == IOG_ITEM_UNIT_CALC_DISTINCT) {
+
+                    double ts = tracer_->position->key();
+
+                    /* when SHIFT key is pressed, try updating the newest dialog. Otherwise, create a new one */
+                    emit openDistributionDialog(currentIOG->valueUnitField(),
+                                                    buildDistributionFilter(time_as_epoch_,currentIOG->filter(),ts,currentIOG->getInterval()).toUtf8().data(),
+                                                    (event->modifiers()&Qt::ShiftModifier));
+                }
+            }
+        }
+    }
 }
 
 void IOGraphDialog::mouseMoved(QMouseEvent *event)
@@ -1540,7 +1646,7 @@ void IOGraphDialog::loadProfileGraphs(uat_field_t* io_graph_fields)
 
     setUatModel(static_uat_model_);
 
-    uat_delegate_ = new UatDelegate(ui->graphUat);
+    uat_delegate_ = new IOGraphUatDelegate(ui->graphUat);
     ui->graphUat->setModel(uat_model_);
     ui->graphUat->setItemDelegate(uat_delegate_);
 
@@ -2037,6 +2143,7 @@ void IOGraphDialog::actionTimeOfDayTriggered(bool checked)
     } else {
         ui->ioPlot->xAxis->setTicker(number_ticker_);
     }
+    time_as_epoch_ = checked;
     auto_axes_ = false;
     scheduleRecalc(true);
     auto_axes_ = orig_auto;
@@ -2044,6 +2151,40 @@ void IOGraphDialog::actionTimeOfDayTriggered(bool checked)
     nstime_delta(&orig_start, &start_time_, &orig_start);
     ui->ioPlot->xAxis->moveRange(nstime_to_sec(&orig_start));
     updateHint();
+}
+
+QString IOGraphDialog::buildDistributionFilter(bool time_as_epoch, QString filter, double time_position, int interval)
+{
+    QString dist_filter;
+    QString paren_left;
+    QString paren_right;
+
+    if(!filter.isEmpty()) {
+        dist_filter += QStringLiteral("( %1 ) && " ).arg(filter);
+        paren_left = "(";
+        paren_right = ")";
+    }
+
+    /* The time interval filter depends on the Graph settings:
+     * it is either based on the Epoch arrival time,
+     * or the relative time.
+     * In both cases the SCALE must be taken into account though.
+     */
+    QString dis_filter;
+    if(!time_as_epoch) {
+        dis_filter = QString(paren_left + "frame.time_relative>=%1 && frame.time_relative<%2" + paren_right)
+                      .arg(QString::number(time_position))
+                      .arg(QString::number(time_position + interval/SCALE));
+    }
+    else {
+        const QString lower = QString::number(time_position, 'f', 9);
+        const QString upper = QString::number(time_position + interval / SCALE, 'f', 9);
+
+        dis_filter = QStringLiteral("%1frame.time_epoch>=%2 && frame.time_epoch<%3%4")
+                  .arg(paren_left, lower, upper, paren_right);
+    }
+
+    return QString(dist_filter + dis_filter);
 }
 
 void IOGraphDialog::makeCsv(QTextStream &stream) const

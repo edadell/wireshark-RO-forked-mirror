@@ -1939,6 +1939,54 @@ the total number of bytes transmitted to the client (unidirectionally) at IP add
   =======================================================================================================================
 --
 
+-z io,stat,__interval__,"NSHANNON|DISTINCT(__field1__[,__field2__][,__field3__][,__field4__])__filter__"::
++
+--
+`NSHANNON` and `DISTINCT` accept between 1 and 4 comma-separated fields (forming a composite tuple) and
+compute the following per-interval metrics:
+
+**NSHANNON**(field1[,field2][,field3][field4])filter` - Computes the normalized Shannon entropy on [0,1] across
+the observed composite keys in the interval (`0.0` when __K__<=1, `1.0` for a uniform distribution).
+
+**DISTINCT**(field1[,field2][,field3][field4])filter` - Counts the number of unique composite keys (__K__)
+observed in the interval.
+
+This syntax is compatible with the previous one and you can mix operators, however remember the same rules
+apply for the filter presence and syntax.
+
+  tshark -n -q -r 2026-12-04-seven-days-of-scans-and-probes-and-traffic-hitting-my-web-server.pcap -z io,stat,86400,
+  "FRAMES()",
+  "FRAMES()dns.qry.name",
+  'FRAMES()!icmp&&dns.qry.name',
+  "DISTINCT(ip.src,tcp.dstport)ip.src&&tcp.dstport&&(ip.dst == 203.161.44.208/32)",
+  "NSHANNON(ip.src,tcp.dstport)ip.src&&tcp.dstport&&(ip.dst == 203.161.44.208/32)"
+
+  =========================================================================================
+  | IO Statistics                                                                         |
+  |                                                                                       |
+  | Duration: 613993.640475 secs                                                          |
+  | Interval: 86400 secs                                                                  |
+  |                                                                                       |
+  | Col  1: FRAMES()                                                                      |
+  |      2: FRAMES()dns.qry.name                                                          |
+  |      3: FRAMES()!icmp&&dns.qry.name                                                   |
+  |      4: DISTINCT(ip.src,tcp.dstport)ip.src&&tcp.dstport&&(ip.dst == 203.161.44.208/32)|
+  |      5: NSHANNON(ip.src,tcp.dstport)ip.src&&tcp.dstport&&(ip.dst == 203.161.44.208/32)|
+  |---------------------------------------------------------------------------------------|
+  |                |1       |2       |3       |4         |5         |                     |
+  | Interval       | FRAMES | FRAMES | FRAMES | DISTINCT | NSHANNON |                     |
+  |-----------------------------------------------------------------|                     |
+  |     0 <> 86400 |  83614 |    108 |     54 |    28114 | 0,948084 |                     |
+  | 86400 <> 172800|  84610 |     34 |     18 |    27519 | 0,947079 |                     |
+  |172800 <> 259200|  97033 |     60 |     30 |    28290 | 0,871819 |                     |
+  |259200 <> 345600|  91293 |    113 |     58 |    29032 | 0,916928 |                     |
+  |345600 <> 432000|  84640 |     56 |     28 |    28383 | 0,941872 |                     |
+  |432000 <> 518400|  85270 |     72 |     36 |    29406 | 0,950936 |                     |
+  |518400 <> 604800|  91429 |     92 |     46 |    29333 | 0,913320 |                     |
+  |604800 <> Dur   |  10872 |      6 |      3 |     3562 | 0,880813 |                     |
+  =========================================================================================
+--
+
 *-z* ip_hosts,tree[,__filter__]::
 Calculate statistics on IPv4 addresses, with source and destination addresses
 all grouped together.

@@ -58,6 +58,12 @@ public:
      */
     ~DistributionDialog();
 
+    /**
+     * @brief Finish initialising the dialog after construction.
+     *
+     */
+    void update(QString filter);
+
 signals:
     /**
      * @brief Emitted when a filter action of the context menu is triggered.

@@ -22,6 +22,7 @@
 #include <wsutil/time_util.h>
 #include <wsutil/to_str.h>
 #include <wsutil/cmdarg_err.h>
+#include <ui/io_graph_item.h>
 
 #define CALC_TYPE_FRAMES 0
 #define CALC_TYPE_BYTES  1
@@ -32,6 +33,8 @@
 #define CALC_TYPE_MAX    6
 #define CALC_TYPE_AVG    7
 #define CALC_TYPE_LOAD   8
+#define CALC_TYPE_NSHANNON   9
+#define CALC_TYPE_DISTINCT  10
 
 void register_tap_listener_iostat(void);
 
@@ -50,6 +53,8 @@ static calc_type_ent_t calc_type_table[] = {
     { "MAX",          CALC_TYPE_MAX },
     { "AVG",          CALC_TYPE_AVG },
     { "LOAD",         CALC_TYPE_LOAD },
+    { "NSHANNON",     CALC_TYPE_NSHANNON },
+    { "DISTINCT",     CALC_TYPE_DISTINCT },
     { NULL, 0 }
 };
 
@@ -66,6 +71,7 @@ typedef struct _io_stat_t {
     uint32_t *max_frame;   /* The max frame number displayed in each stat column */
     int *hf_indexes;
     int *calc_type;        /* The statistic type */
+    io_graph_distribution_cfg_t **dist_cfgs; /* The distribution configuration, if any */
 } io_stat_t;
 
 typedef struct _io_stat_item_t {
@@ -73,14 +79,15 @@ typedef struct _io_stat_item_t {
     struct _io_stat_item_t *next;
     struct _io_stat_item_t *prev;
     uint64_t start_time;   /* Time since start of capture (us)*/
-    int colnum;           /* Column number of this stat (0 to n) */
-    uint32_t frames;
+    int colnum;            /* Column number of this stat (0 to n) */
+    uint32_t frames;       /* Number of frames found for this item */
     uint32_t num;          /* The sample size of a given statistic (only needed for AVG) */
     union {    /* The accumulated data for the calculation of that statistic */
         uint64_t counter;
         float float_counter;
         double double_counter;
     };
+    io_graph_distribution_t *distribution;  /* Distribution structure for either N-Shannon or Distinct operators, if any */
 } io_stat_item_t;
 
 static char *io_decimal_point;
@@ -180,10 +187,28 @@ iostat_packet(void *arg, packet_info *pinfo, epan_dissect_t *edt, const void *du
     it = mit->prev;
 
     /* If we have moved into a new interval (row), create a new io_stat_item_t struct for every interval
-    *  between the last struct and this one. If an item was not found in a previous interval, an empty
-    *  struct will be created for it. */
+     *  between the last struct and this one. If an item was not found in a previous interval, an empty
+     *  struct will be created for it. */
+    // XXX -this leaves the last interval unfrozen
     rt = relative_time;
     while (rt >= it->start_time + parent->interval) {
+
+        /* We don't need to keep the whole distribution data any longer,
+         * so just freeze it now.
+         */
+        switch (parent->calc_type[it->colnum]) {
+        case CALC_TYPE_NSHANNON:
+            io_graph_nshannon_calculate(it->distribution);
+            io_graph_nshannon_freeze(it->distribution);
+            break;
+        case CALC_TYPE_DISTINCT:
+            io_graph_distinct_calculate(it->distribution);
+            io_graph_distinct_freeze(it->distribution);
+            break;
+        default:
+            break;
+        }
+
         it->next = g_new(io_stat_item_t, 1);
         it->next->prev = it;
         it->next->next = NULL;
@@ -195,6 +220,7 @@ iostat_packet(void *arg, packet_info *pinfo, epan_dissect_t *edt, const void *du
         it->counter = 0; /* 64-bit, type-punning with double is fine */
         it->num = 0;
         it->colnum = it->prev->colnum;
+        it->distribution = g_malloc0(sizeof(io_graph_distribution_t));
     }
 
     /* Store info in the current structure */
@@ -501,6 +527,20 @@ iostat_packet(void *arg, packet_info *pinfo, epan_dissect_t *edt, const void *du
             }
         }
         break;
+    case CALC_TYPE_NSHANNON:
+    case CALC_TYPE_DISTINCT:
+        /* On first packet of the interval, initialize a distribution */
+        if(it->frames == 1) {
+            it->distribution  = g_new0(io_graph_distribution_t, 1);
+            io_graph_distribution_init(it->distribution);
+        }
+
+        io_graph_distribution_cfg_t *cfg = parent->dist_cfgs[it->colnum];
+        if(!io_graph_distribution_record(&it->distribution, edt, cfg)) {
+            cmdarg_err("\ntshark: An expected field was not found, check the command parameters.\n");
+            return TAP_PACKET_FAILED;
+        }
+        break;
     }
     /* Store the highest value for this item in order to determine the width of each stat column.
     *  For real numbers we only need to know its magnitude (the value to the left of the decimal point
@@ -569,6 +609,10 @@ iostat_packet(void *arg, packet_info *pinfo, epan_dissect_t *edt, const void *du
                         MAX(parent->max_vals[it->colnum], it->counter/it->num);
                     break;
             }
+        // XXX - TO DO, but it happens to work like this
+        case CALC_TYPE_NSHANNON:
+        case CALC_TYPE_DISTINCT:
+            break;
     }
     return TAP_PACKET_REDRAW;
 }
@@ -775,12 +819,12 @@ fill_start_time(const io_stat_t *iot, const nstime_t *rel_time, ws_tsprec_e invl
 }
 
 static char*
-iostat_get_item_value(const io_stat_t *iot, io_stat_item_t *item, const char *fmt, unsigned j, uint64_t interval)
+iostat_get_item_value(const io_stat_t *iot, io_stat_item_t *item, const char *fmt, unsigned col, uint64_t interval)
 {
     uint32_t num;
     unsigned type, ftype;
 
-    type = iot->calc_type[j];
+    type = iot->calc_type[col];
 
     if (item) {
         switch (type) {
@@ -795,7 +839,7 @@ iostat_get_item_value(const io_stat_t *iot, io_stat_item_t *item, const char *fm
         case CALC_TYPE_SUM:
         case CALC_TYPE_MIN:
         case CALC_TYPE_MAX:
-            ftype = proto_registrar_get_ftype(iot->hf_indexes[j]);
+            ftype = proto_registrar_get_ftype(iot->hf_indexes[col]);
             switch (ftype) {
             case FT_FLOAT:
                 return g_strdup_printf(fmt, item->float_counter);
@@ -815,7 +859,7 @@ iostat_get_item_value(const io_stat_t *iot, io_stat_item_t *item, const char *fm
             num = item->num;
             if (num == 0)
                 num = 1;
-            ftype = proto_registrar_get_ftype(iot->hf_indexes[j]);
+            ftype = proto_registrar_get_ftype(iot->hf_indexes[col]);
             switch (ftype) {
             case FT_FLOAT:
                 return g_strdup_printf(fmt, item->float_counter/num);
@@ -834,7 +878,7 @@ iostat_get_item_value(const io_stat_t *iot, io_stat_item_t *item, const char *fm
         case CALC_TYPE_LOAD:
             if (interval == 0)
                 break;
-            ftype = proto_registrar_get_ftype(iot->hf_indexes[j]);
+            ftype = proto_registrar_get_ftype(iot->hf_indexes[col]);
             switch (ftype) {
             case FT_RELATIVE_TIME:
                 return g_strdup_printf(fmt,
@@ -842,6 +886,14 @@ iostat_get_item_value(const io_stat_t *iot, io_stat_item_t *item, const char *fm
                        (int)((item->counter%interval)*UINT64_C(1000000) / interval));
             }
             break;
+
+        case CALC_TYPE_NSHANNON:
+            return g_strdup_printf(fmt, io_graph_nshannon_get(item->distribution));
+            break;
+        case CALC_TYPE_DISTINCT:
+            return g_strdup_printf(fmt, (uint64_t)io_graph_distinct_get(item->distribution));
+            break;
+
         }
     }
     return g_strdup_printf(fmt, (uint64_t)0, (uint64_t)0);
@@ -898,6 +950,19 @@ iostat_calc_cols_width_and_fmt(io_stat_t *iot, uint64_t interval, column_width* 
             val_mag = MAX(5, val_mag);
             col_w[j].val = val_mag;
             fmt = g_strdup_printf("%%%u"PRIu64, val_mag);
+            break;
+
+        case CALC_TYPE_DISTINCT:
+            val_mag = magnitude(iot->max_vals[j], 15);
+            val_mag = MAX(8, val_mag);
+            col_w[j].val = val_mag;
+            fmt = g_strdup_printf("%%%u"PRIu64, val_mag);
+            break;
+
+        case CALC_TYPE_NSHANNON:
+            val_mag = 8;
+            col_w[j].val = val_mag;
+            fmt = g_strdup_printf("%%%u.6f", val_mag);
             break;
 
         default:
@@ -1463,18 +1528,89 @@ register_io_tap(io_stat_t *io, unsigned int i, const char *filter, GString *err)
                 memcpy(field, p, parenp-p);
                 field[parenp-p] = '\0';
                 flt = parenp + 1;
-                if (io->calc_type[i] == CALC_TYPE_FRAMES || io->calc_type[i] == CALC_TYPE_BYTES)
+
+                /* The calc operator either needs an hfi (MAX/MIN,..) or
+                 * maybe several (distribution operators), or none at all (FRAMES, BYTES).
+                 */
+                switch (io->calc_type[i]) {
+
+                /* no hfi required, but the operator is still using () notation without parameter */
+                case CALC_TYPE_FRAMES:
+                case CALC_TYPE_BYTES:
                     break;
-                hfi = proto_registrar_get_byname(field);
-                if (!hfi) {
-                    cmdarg_err("\ntshark: There is no field named '%s'.\n", field);
-                    g_free(field);
-                    return false;
+
+                /* one or more hfi(s) required */
+                case CALC_TYPE_NSHANNON:
+                case CALC_TYPE_DISTINCT: {
+                    /* extract hfis from the filter string */
+
+                    /* Maximum is 4 fields, so request 5 max and check if we really have 4 max.
+                     * Note: per this definition, empty fields are counted as one.
+                     */
+                    gchar **dist_fields = g_strsplit(field, ",", 5);
+                    if(g_strv_length(dist_fields) > 4) {
+
+                        cmdarg_err("\ntshark: Limited to 4 fields maximum.\n");
+                        g_free(field);
+                        g_strfreev(dist_fields);
+                        return false;
+                    }
+
+                    if (io->dist_cfgs[i] == NULL) {
+                        io->dist_cfgs[i] = g_new0(io_graph_distribution_cfg_t, 1);
+                    }
+                    if (io->dist_cfgs[i]->hf_indexes == NULL) {
+                        io->dist_cfgs[i]->hf_indexes = g_array_new(FALSE, FALSE, sizeof(int));
+                    }
+
+                    // build the distribution configuration
+                    for (guint k = 0; dist_fields[k] != NULL; k++) {
+                        // trim and ignore "empty" strings
+                        g_strstrip(dist_fields[k]);
+                        if (dist_fields[k][0] == '\0') {
+                            continue;
+                        }
+                        int hf_index = -1;
+                        /* Check if this field supports distribution operators,
+                         * we may force to IOG_ITEM_UNIT_CALC_NSHANNON for now.
+                         */
+                        GString *error = check_field_unit(dist_fields[k], &hf_index, IOG_ITEM_UNIT_CALC_NSHANNON, "Packets");
+                        if (error) {
+                            cmdarg_err("\ntshark: This field %s(*) doesn't support the specified operator.\n", dist_fields[k]);
+                            g_string_free(error, TRUE);
+                            g_strfreev(dist_fields);
+                            return false;
+                        }
+
+                        // XXX - somewhat redundant with hf_index, but later we want to handle homonyms
+                        hfi = proto_registrar_get_byname(dist_fields[k]);
+                        if (hfi) {
+                            // finally - We identified an hfi and we can add it to the distribution config
+                            g_array_append_val(io->dist_cfgs[i]->hf_indexes, hfi->id);
+                        }
+                        /* else : proto_registrar_get_byname() is already called by check_field_unit,
+                                  so no need of a redundant error handling here */
+                    }
+
+                    break;
                 }
 
-                io->hf_indexes[i] = hfi->id;
+                /* one hfi required */
+                default:
+                    hfi = proto_registrar_get_byname(field);
+                    if (!hfi) {
+                        cmdarg_err("\ntshark: There is no field named '%s'.\n", field);
+                        g_free(field);
+                        return false;
+                    }
+                    io->hf_indexes[i] = hfi->id;
+                    break;
+                }
                 break;
             }
+            /* else: the operator is not using () syntax and hence there are no parameters,
+             * typically FRAMES, BYTES operators.
+             */
         } else {
             if (io->calc_type[i] == CALC_TYPE_FRAMES || io->calc_type[i] == CALC_TYPE_BYTES)
                 flt = "";
@@ -1507,6 +1643,8 @@ register_io_tap(io_stat_t *io, unsigned int i, const char *filter, GString *err)
             case CALC_TYPE_MAX:
             case CALC_TYPE_MIN:
             case CALC_TYPE_AVG:
+            case CALC_TYPE_NSHANNON:
+            case CALC_TYPE_DISTINCT:
                 break;
             default:
                 cmdarg_err("\ntshark: %s is a float field, so %s(*) calculations are not supported on it.",
@@ -1527,6 +1665,21 @@ register_io_tap(io_stat_t *io, unsigned int i, const char *filter, GString *err)
                 break;
             default:
                 cmdarg_err("\ntshark: %s is a relative-time field, so %s(*) calculations are not supported on it.",
+                    field,
+                    calc_type_table[j].func_name);
+                return false;
+            }
+            break;
+        case FT_IPv4:
+        case FT_IPv6:
+            /* these types only supports N-Shannon, DISTINCT */
+            // XXX - there can be more types than these 2 ones, and that must be consistent with io_graph_item
+            switch (io->calc_type[i]) {
+            case CALC_TYPE_NSHANNON:
+            case CALC_TYPE_DISTINCT:
+                break;
+            default:
+                cmdarg_err("\ntshark: %s is either an Address or other specific type value, so %s(*) calculations are not supported on it.",
                     field,
                     calc_type_table[j].func_name);
                 return false;
@@ -1763,6 +1916,7 @@ iostat_init(const char *opt_arg, void *userdata _U_)
     io->max_frame  = g_new(uint32_t, io->num_cols);
     io->hf_indexes = g_new(int, io->num_cols);
     io->calc_type  = g_new(int, io->num_cols);
+    io->dist_cfgs  = g_new0(io_graph_distribution_cfg_t *, io->num_cols);
 
     for (i=0; i<io->num_cols; i++) {
         io->max_vals[i]  = 0;

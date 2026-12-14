@@ -74,6 +74,7 @@ class AccordionFrame;
 class DataSourceTab;
 class CaptureOptionsDialog;
 class DisStreamDialog;
+class DistributionDialog;
 class InPacketSearch;
 class PrintDialog;
 class FileSetDialog;
@@ -288,8 +289,9 @@ private:
     InPacketSearch *in_packet_search_; /**< In-packet search for the main-window proto tree. */
     QPoint dragStartPosition; /**< Mouse position recorded at the start of a drag operation. */
 
-    QPointer<TLSKeylogDialog> tlskeylog_dialog_; /**< Modeless TLS keylog dialog; null when not open. */
-    QPointer<PreferencesDialog> preferences_dialog_; /**< Open Preferences dialog; null when none exists. */
+    QPointer<TLSKeylogDialog> tlskeylog_dialog_;       /**< Modeless TLS keylog dialog; null when not open. */
+    QPointer<PreferencesDialog> preferences_dialog_;   /**< Open Preferences dialog; null when none exists. */
+    QPointer<DistributionDialog> distribution_dialog_; /**< Distributions dialog; null when none exists.    */
 
     /**
      * @brief Freezes the packet list and disables UI elements during long operations.
@@ -509,6 +511,14 @@ private:
      * @param color_number Colour slot index (1–10); -1 for a temporary rule.
      */
     void colorizeWithFilter(QByteArray filter, int color_number = -1);
+
+    /**
+     * @brief Opens a Distribution Dialog with the given parameters.
+     * @param dist_keys    The distribution keys.
+     * @param filter       The display filter.
+     * @param tryUpdating  true to try updating an existing distribution dialog.
+     */
+    void openDistributionDialog(QString dist_keys, QString filter, bool tryUpdating);
 
 signals:
     /**

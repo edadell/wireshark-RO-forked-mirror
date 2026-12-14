@@ -42,8 +42,11 @@ IOGraph::IOGraph(QCustomPlot* parent, const char* type_unit_name) :
     asAOT_(false),
     useEWMA_(false),
     type_unit_name_(type_unit_name),
-    cur_idx_(-1)
+    cur_idx_(-1),
+    frozen_upto_(0)
 {
+    distribution_cfg_.hf_indexes = g_array_new(FALSE, FALSE, sizeof(int));
+
     GString* error_string;
     error_string = register_tap_listener("frame",
         this,
@@ -64,6 +67,16 @@ IOGraph::IOGraph(QCustomPlot* parent, const char* type_unit_name) :
 
 IOGraph::~IOGraph() {
     removeTapListener();
+
+    if (!items_.empty()) {
+        reset_io_graph_items(&items_[0], items_.size(), hf_index_);
+    }
+
+    if (distribution_cfg_.hf_indexes) {
+        g_array_free(distribution_cfg_.hf_indexes, TRUE);
+        distribution_cfg_.hf_indexes = nullptr;
+    }
+
 }
 
 void IOGraph::removeTapListener()
@@ -98,22 +111,53 @@ bool IOGraph::setFilter(const QString& filter)
         }
     }
 
-    // Check our value unit + field combo.
-    error_string = check_field_unit(vu_field_.toUtf8().constData(), NULL, val_units_, type_unit_name_);
-    if (error_string) {
-        config_err_ = error_string->str;
-        g_string_free(error_string, true);
-        return false;
-    }
+    /* Distribution operators (N-Shannon/Distinct) are atypical cases where the Y Field is a list of one or more named fields,
+     * separated by the ',' character.
+     * The "rules" for handling this part are the very same than the ones from the
+     * Distribution dialog. Consistency (syntax, behavior) between both is highly necessary.
+     */
+    // XXX - turn this to a switch/case whenever the list grows significantly
+    if( (val_units_ == IOG_ITEM_UNIT_CALC_NSHANNON) ||
+        (val_units_ == IOG_ITEM_UNIT_CALC_DISTINCT)) {
+        // XXX - TO DO : check - again - that fields are allowed for a distribution
 
-    // Make sure vu_field_ survives edt tree pruning by adding it to our filter
-    // expression.
-    if (val_units_ >= IOG_ITEM_UNIT_CALC_SUM && !vu_field_.isEmpty() && hf_index_ >= 0) {
-        if (full_filter.isEmpty()) {
-            full_filter = vu_field_;
+        QStringList dfields;
+        for (const QString &raw : vu_field_.split(',', Qt::SkipEmptyParts)) {
+            const QString f = raw.trimmed();
+            if (!f.isEmpty()) dfields.append(f);
         }
+
+        if (!dfields.isEmpty()) {
+            const QString field_expr = dfields.join(QStringLiteral(" && "));
+            if (full_filter.isEmpty()) {
+                full_filter = field_expr;
+            } else {
+                full_filter = QStringLiteral("(") + full_filter + QStringLiteral(") && ") + field_expr;
+            }
+        }
+        /* A distribution needs at least one field */
         else {
-            full_filter += QStringLiteral(" && (%1)").arg(vu_field_);
+            config_err_ = QStringLiteral("Y Field cannot be empty");
+            return false;
+        }
+    }
+    else {
+        // Check our value unit + field combo.
+        error_string = check_field_unit(vu_field_.toUtf8().constData(), NULL, val_units_, type_unit_name_);
+        if (error_string) {
+            config_err_ = error_string->str;
+            g_string_free(error_string, true);
+            return false;
+        }
+        // Make sure vu_field_ survives edt tree pruning by adding it to our filter
+        // expression.
+        if (val_units_ >= IOG_ITEM_UNIT_CALC_SUM && !vu_field_.isEmpty() && hf_index_ >= 0) {
+            if (full_filter.isEmpty()) {
+                full_filter = vu_field_;
+            }
+            else {
+                full_filter += QStringLiteral(" && (%1)").arg(vu_field_);
+            }
         }
     }
 
@@ -272,16 +316,31 @@ void IOGraph::setValueUnits(int val_units)
 void IOGraph::setValueUnitField(const QString& vu_field)
 {
     int old_hf_index = hf_index_;
+    QString old_vu_field = vu_field_;
 
     vu_field_ = vu_field.trimmed();
     hf_index_ = -1;
 
-    const header_field_info* hfi = proto_registrar_get_byname(vu_field_.toUtf8().constData());
-    if (hfi) {
-        hf_index_ = hfi->id;
+    clearDistributionFields();
+
+    switch (val_units_) {
+    case IOG_ITEM_UNIT_CALC_NSHANNON:
+        parseDistributionFields(vu_field_);
+        distribution_cfg_.fillsTop = false;
+        break;
+    case IOG_ITEM_UNIT_CALC_DISTINCT:
+        parseDistributionFields(vu_field_);
+        distribution_cfg_.fillsTop = true;
+        break;
+    default:
+        const header_field_info* hfi = proto_registrar_get_byname(vu_field_.toUtf8().constData());
+        if (hfi) {
+            hf_index_ = hfi->id;
+        }
+        break;
     }
 
-    if (old_hf_index != hf_index_) {
+    if ((old_hf_index != hf_index_) || (old_vu_field != vu_field_)) {
         // If the field changed, and val_units is a type that uses it,
         // we need to retap. setFilter will handle that.
         setFilter(filter_); // Check config & prime vu field
@@ -336,6 +395,7 @@ int IOGraph::packetFromTime(double ts) const
 void IOGraph::clearAllData()
 {
     cur_idx_ = -1;
+    frozen_upto_ = 0;
     if (items_.size()) {
         reset_io_graph_items(&items_[0], items_.size(), hf_index_);
     }
@@ -515,6 +575,51 @@ void IOGraph::captureEvent(const CaptureEvent& e)
     {
         removeTapListener();
     }
+
+    if ((e.captureContext() == CaptureEvent::Retap) &&
+        (e.eventType() == CaptureEvent::Finished))
+    {
+        // free some memory related to distributions
+        freezeClosedIntervals();
+    }
+}
+
+void IOGraph::freezeDistributions()
+{
+    /* Only one distribution object is likely to have
+     * data, but it's handy to clean them all. */
+    for (auto &item : items_) {
+        io_graph_nshannon_freeze(item.distribution);
+        io_graph_distinct_freeze(item.distribution);
+    }
+}
+
+void IOGraph::freezeClosedIntervals() {
+
+    if (!(interval_ > 0)) // while supposedly checked by the UI, avoid unexpected cases
+        return;
+
+    if (cur_idx_ < 0 || items_.empty())
+        return;
+
+    // hard-coded 1s tolerance margin
+    const int margin = qMax(2, (int) ((1000 + interval_ - 1) / interval_));
+
+    int limit = cur_idx_ - margin;
+    if (limit > (int) items_.size())
+        limit = (int) items_.size();
+
+    if (limit <= frozen_upto_)
+        return;
+
+    // freeze old but still recent items
+    for (int i = frozen_upto_; i < limit; ++i) {
+        if (items_[i].distribution) {
+            io_graph_nshannon_freeze(items_[i].distribution);
+            io_graph_distinct_freeze(items_[i].distribution);
+        }
+    }
+    frozen_upto_ = limit;
 }
 
 void IOGraph::reloadValueUnitField()
@@ -591,7 +696,13 @@ bool IOGraph::hasItemToShow(int idx, double value) const
         break;
 
     default:
-        result = true;
+        if( (val_units_ == IOG_ITEM_UNIT_CALC_NSHANNON) ||
+           (val_units_ == IOG_ITEM_UNIT_CALC_DISTINCT) ) {
+            result = true;
+            if (value == 0.0 ) {
+                result = false;
+            }
+        }
         break;
     }
 
@@ -604,6 +715,11 @@ void IOGraph::setInterval(int interval)
     if (bars_) {
         bars_->setWidth(interval_ / SCALE_F);
     }
+}
+
+int IOGraph::getInterval()
+{
+    return interval_;
 }
 
 // Get the value at the given interval (idx) for the current value unit.
@@ -679,7 +795,10 @@ tap_packet_status IOGraph::tapPacket(void* iog_ptr, packet_info* pinfo, epan_dis
         //reset_io_graph_items(&iog->items_[old_size], new_size - old_size);
     }
 
-    /* update num_items */
+    /* Update num_items.
+     * Note that the opposite (idx<iog->cur_idx_) might happen during
+     * a retap with a bigger interval.
+     */
     if (idx > iog->cur_idx_) {
         iog->cur_idx_ = idx;
         recalc = true;
@@ -696,8 +815,16 @@ tap_packet_status IOGraph::tapPacket(void* iog_ptr, packet_info* pinfo, epan_dis
         adv_edt = edt;
     }
 
-    if (!update_io_graph_item(&iog->items_[0], idx, pinfo, adv_edt, iog->hf_index_, iog->val_units_, iog->interval_)) {
-        return TAP_PACKET_DONT_REDRAW;
+    if( (iog->val_units_ == IOG_ITEM_UNIT_CALC_NSHANNON) ||
+        (iog->val_units_ == IOG_ITEM_UNIT_CALC_DISTINCT) ) {
+        if (!update_io_graph_item(&iog->items_[0], idx, pinfo, adv_edt, iog->hf_index_, iog->val_units_, iog->interval_, &iog->distribution_cfg_ )) {
+            return TAP_PACKET_DONT_REDRAW;
+        }
+    }
+    else {
+        if (!update_io_graph_item(&iog->items_[0], idx, pinfo, adv_edt, iog->hf_index_, iog->val_units_, iog->interval_, NULL)) {
+            return TAP_PACKET_DONT_REDRAW;
+        }
     }
 
     //    qDebug() << "=tapPacket" << iog->name_ << idx << iog->hf_index_ << iog->val_units_ << iog->num_items_;
@@ -721,4 +848,49 @@ void IOGraph::tapDraw(void* iog_ptr)
     if (iog->bars_) {
         //        qDebug() << "=tapDraw b" << iog->name_ << iog->bars_->data()->keys().size();
     }
+}
+
+void IOGraph::parseDistributionFields(const QString &list)
+{
+    const QStringList names = list.split(',', Qt::SkipEmptyParts);
+    for (const QString &raw : names) {
+        const header_field_info *hfi = proto_registrar_get_byname(raw.trimmed().toUtf8().constData());
+
+        if (!hfi) {
+            clearDistributionFields();
+            return;
+        }
+
+        int id = hfi->id;
+        g_array_append_val(distribution_cfg_.hf_indexes, id);
+    }
+}
+
+void IOGraph::clearDistributionFields()
+{
+    if (distribution_cfg_.hf_indexes)
+        g_array_set_size(distribution_cfg_.hf_indexes, 0);
+}
+
+bool IOGraph::distributionTotalPacketsFromTime(double ts, guint32 *total) const
+{
+    int idx = ts * 1000 / interval_;
+    if (idx < 0 || idx >= (int) items_.size()) return false;
+
+    const io_graph_item_t &item = items_[idx];
+    if (!item.distribution) return false;
+
+    *total = item.distribution->total_packets;
+    return true;
+}
+
+top_list_t * IOGraph::distributionTopListFromTime(double ts) const
+{
+    int idx = ts * SCALE_F / interval_;
+    if (idx < 0 || idx >= (int) items_.size()) return NULL;
+
+    const io_graph_item_t &item = items_[idx];
+    if (!item.distribution) return NULL;
+
+    return get_top_list(item.distribution);
 }

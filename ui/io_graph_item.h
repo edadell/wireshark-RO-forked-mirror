@@ -25,6 +25,13 @@ extern "C" {
 
 /**
  * @brief Selects the Y-axis value unit or aggregate calculation mode for an I/O graph plot.
+ *
+ * The most basic units are packet volumetric indicators (Packets, Bytes, Bits),
+ * then come the aggregate calculation which are either some field calculated volumetric
+ * indicators (Sum, Count Frames/Fields, Throughput), or the more elaborated, calculated,
+ * field indicators (Max, Min, Avg, Load, Shannon/Distinct).
+ * This list is maintained in no particular order, but typically new entries are just appended.
+ *
  */
 typedef enum {
     IOG_ITEM_UNIT_FIRST,                                    /**< Sentinel: first valid unit value */
@@ -39,10 +46,62 @@ typedef enum {
     IOG_ITEM_UNIT_CALC_AVERAGE,                             /**< Plot average field value per interval */
     IOG_ITEM_UNIT_CALC_THROUGHPUT,                          /**< Plot throughput (bits or bytes per second) per interval */
     IOG_ITEM_UNIT_CALC_LOAD,                                /**< Plot load average (e.g. for response-time fields) per interval */
-    IOG_ITEM_UNIT_LAST           = IOG_ITEM_UNIT_CALC_LOAD, /**< Sentinel: last valid unit value */
+    IOG_ITEM_UNIT_CALC_NSHANNON,                            /**< Plot Normalized Shannon entropy of the filter fields values */
+    IOG_ITEM_UNIT_CALC_DISTINCT,                            /**< Plot Distinct Value of the filter fields values */
+    IOG_ITEM_UNIT_LAST       = IOG_ITEM_UNIT_CALC_DISTINCT, /**< Sentinel: last valid unit value */
     NUM_IOG_ITEM_UNITS                                      /**< Sentinel: total number of unit values */
 } io_graph_item_unit_t;
 
+#define TOP_N 10
+
+/**
+ * @brief Defines an element of the TOP N.
+ *
+ */
+typedef struct {
+    void *hkey;
+    uint32_t count;
+} top_entry_t;
+
+/**
+ * @brief Defines the TOP N data structure.
+ *
+ */
+typedef struct {
+    top_entry_t *items[TOP_N];
+    uint8_t count;
+    uint32_t min_count;
+} top_list_t;
+
+/**
+ * @brief A Distribution structure for storing keys and their associated values.
+ *
+ * The distribution itself is stored as a GHashTable,
+ * and it was built by processing total_packets packets.
+ * To make readings faster particularly once the frozen state is reached,
+ * some members are computed only once/read x times eventually.
+ * Except late_packets which tracks packets that couldn't be processed in their
+ * appropriate bucket (because of a merged PCAP, or delayed capturing).
+ * Once the distribution is no more accepting entries, it is in frozen state.
+ *
+ */
+typedef struct {
+    GHashTable *joint_counts; /**< Distribution key */
+    uint32_t total_packets;   /**< Total Number of packets seen */
+    double entropy;           /**< Once in frozen state, the computed N-Shannon entropy */
+    uint32_t distinct;        /**< Once in frozen state, the computed Distinct (cardinality) value */
+    uint32_t late_packets;    /**< Once in frozen state, the number of late packets that couldn't be added */
+    bool frozen;              /**< True when it's already in frozen state */
+    top_list_t *top;          /**< Top N elements, if applicable (Distinct) */
+} io_graph_distribution_t;
+
+/**
+ * @brief A Distribution configuration storing which indexes are necessary for building the Distribution structure (io_graph_distribution_t)
+ */
+typedef struct {
+    GArray *hf_indexes;
+    bool    fillsTop;         /**< True if Top N must be filled */
+} io_graph_distribution_cfg_t;
 
 /**
  * @brief Accumulated statistics for all frames falling within a single I/O graph time interval.
@@ -84,7 +143,86 @@ typedef struct _io_graph_item_t {
     uint32_t min_frame_in_invl;   /**< Frame number of the frame that produced the minimum value */
     uint32_t max_frame_in_invl;   /**< Frame number of the frame that produced the maximum value */
     uint32_t last_frame_in_invl;  /**< Frame number of the last frame in this interval */
+
+    io_graph_distribution_t *distribution;  /**< Distribution structure for either N-Shannon or Distinct operators, may be NULL */
 } io_graph_item_t;
+
+/** Initialize a distribution.
+ *
+ * @param distribution [in,out] The distribution to initialize.
+ */
+void io_graph_distribution_init(io_graph_distribution_t *distribution);
+
+/** Add one packet occurence to the distribution.
+ *
+ * @param distribution [in,out] The distribution to update.
+ * @param edt [in] Dissection information for advanced statistics. May be NULL.
+ * @param cfg [in] The distribution configuration (list of fields).
+ * @return true if the update was successful, otherwise false.
+ */
+bool io_graph_distribution_record(io_graph_distribution_t **distribution, const epan_dissect_t *edt,
+                             const io_graph_distribution_cfg_t *cfg);
+
+/** Add one packet to the distribution of an item.
+ *
+ * @param item [in,out] The bucket to update.
+ * @param edt [in] Dissection information for advanced statistics. May be NULL.
+ * @param cfg [in] The distribution configuration (list of fields).
+ * @return true if the update was successful, otherwise false.
+ */
+bool io_graph_distribution_update(io_graph_item_t *item, const epan_dissect_t *edt,
+                             const io_graph_distribution_cfg_t *cfg);
+
+/** Free an io_graph_distribution_t and set the pointer to NULL.
+ *
+ * @param distribution [in,out] Address of the pointer to free (may point to NULL).
+ */
+void io_graph_distribution_reset(io_graph_distribution_t **distribution);
+
+/** Get the Normalized Shannon entropy value of an item's distribution.
+ *
+ * @param distribution [in,out] Address of the distribution to get Shannon's value from.
+ */
+double io_graph_nshannon_get(io_graph_distribution_t *distribution);
+
+/** Freeze the entropy value of an item's distribution, and release the underlying data.
+ *
+ * @param distribution [in,out] Address of the distribution to freeze.
+ */
+void io_graph_nshannon_freeze(io_graph_distribution_t *distribution);
+
+/** Get the Distinct value of an item's distribution.
+ *
+ * @param distribution [in,out] Address of the distribution to get Cardinality's value from.
+ */
+uint32_t io_graph_distinct_get(io_graph_distribution_t *distribution);
+
+/** Freeze the cardinality value of an item's distribution, and release the underlying data.
+ *
+ * @param distribution [in,out] Address of the distribution to freeze.
+ */
+void io_graph_distinct_freeze(io_graph_distribution_t *distribution);
+
+/** Calculate the Normalized Shannon entropy value of a distribution.
+ *
+ * @param distribution [in,out] The distribution to calculate.
+ * @return The computed value, a decimal value between 0 and 1.
+ */
+double io_graph_nshannon_calculate(io_graph_distribution_t *distribution);
+
+/** Calculate the Distinct value of a distribution.
+ *
+ * @param distribution [in,out] The distribution to calculate.
+ * @return The computed value, a positive integer.
+ */
+uint32_t io_graph_distinct_calculate(io_graph_distribution_t *distribution);
+
+/** Return the Top list of a distribution.
+ *
+ * @param distribution [in] The distribution to get the Top list from.
+ * @return The Top N list.
+ */
+top_list_t *get_top_list(const io_graph_distribution_t *distribution);
 
 /** Reset (zero) an io_graph_item_t.
  *
@@ -110,6 +248,8 @@ reset_io_graph_items(io_graph_item_t *items, size_t count, int hf_index _U_) {
         nstime_set_zero(&item->time_max);
         nstime_set_zero(&item->time_min);
         nstime_set_zero(&item->time_tot);
+
+        io_graph_distribution_reset(&item->distribution);
 
 #if 0
         /* XXX - On C, type punning is explicitly allowed since C99 so
@@ -219,10 +359,12 @@ double get_io_graph_item(const io_graph_item_t *items, io_graph_item_unit_t val_
  * @param hf_index [in] Header field index for advanced statistics.
  * @param item_unit [in] The type of unit to calculate. From IOG_ITEM_UNITS.
  * @param interval [in] Timing interval in μs.
+ * @param distribution_cfg [in] A distribution configuration (as hf indexes). May be NULL.
  * @return true if the update was successful, otherwise false.
  */
 static inline bool
-update_io_graph_item(io_graph_item_t *items, int idx, packet_info *pinfo, epan_dissect_t *edt, int hf_index, int item_unit, uint32_t interval) {
+update_io_graph_item(io_graph_item_t *items, int idx, packet_info *pinfo, epan_dissect_t *edt, int hf_index, int item_unit, uint32_t interval,
+                     const io_graph_distribution_cfg_t *distribution_cfg) {
     io_graph_item_t *item = &items[idx];
 
     /* Set the first and last frame num in current interval matching the target field+filter  */
@@ -230,6 +372,21 @@ update_io_graph_item(io_graph_item_t *items, int idx, packet_info *pinfo, epan_d
         item->first_frame_in_invl = pinfo->num;
     }
     item->last_frame_in_invl = pinfo->num;
+
+    /* NSHANNON and DISTINCT. XXX - they are kept isolated for now.
+     * Unlike other operators, we are not updating the volumetric counters (frames, bytes,..).
+     * We call .c functions or we would go through too many include dependencies and loops.
+     * XXX - In the case of late packets, should we return false ?
+     */
+    if(item_unit == IOG_ITEM_UNIT_CALC_NSHANNON) {
+        io_graph_distribution_update(item, edt, distribution_cfg);
+        return true;
+    }
+
+    if(item_unit == IOG_ITEM_UNIT_CALC_DISTINCT) {
+        io_graph_distribution_update(item, edt, distribution_cfg);
+        return true;
+    }
 
     if (edt && hf_index >= 0) {
         GPtrArray *gp;

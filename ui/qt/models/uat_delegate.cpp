@@ -108,6 +108,14 @@ QWidget *UatDelegate::createEditor(QWidget *parent, const QStyleOptionViewItem &
         editor = new FieldFilterEdit(parent);
         break;
 
+    case PT_TXTMOD_PROTO_FIELD_LIST:
+    {
+        FieldFilterEdit *field_edit = new FieldFilterEdit(parent);
+        field_edit->setFieldListMode(true);
+        editor = field_edit;
+        break;
+    }
+
     case PT_TXTMOD_HEXBYTES:
     {
         // Requires input of the form "ab cd ef" (with possibly no or a colon

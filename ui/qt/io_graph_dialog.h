@@ -42,6 +42,7 @@ class IncludeParentCheckBox;
 
 class QCPGraph;
 class QCPItemTracer;
+class QCPItemText;
 class QCPAxisTicker;
 class QCPAxisTickerDateTime;
 
@@ -450,6 +451,13 @@ signals:
      */
     void reloadValueUnitFields();
 
+    /**
+     * @brief Signal emitted to request the opening or refresh of a Distribution dialog.
+     * @param keys The distribution keys.
+     * @param filter The display filter.
+     * @param tryUpdating True if we want to try to refresh an existing dialog.
+     */
+    void openDistributionDialog(QString keys, QString filter, bool tryUpdating);
 
 protected:
     static const int DEFAULT_MOVING_AVERAGE = 0;  /**< Moving average disabled. */
@@ -473,6 +481,7 @@ private:
     QString hint_err_;                         /**< Error string shown in the hint area. */
     QCPGraph *base_graph_;                     /**< The first QCPGraph, used as the time-axis reference. */
     QCPItemTracer *tracer_;                    /**< Crosshair tracer shown on mouse hover. */
+    QCPItemText *dist_tip_ = nullptr;          /**< Tooltip for the Distinct graph values. */
     uint32_t packet_num_;                      /**< Packet number nearest the last click. */
     nstime_t start_time_;                      /**< Timestamp of the first interval. */
     bool mouse_drags_;                         /**< true = drag mode; false = rubber-band zoom mode. */
@@ -487,6 +496,7 @@ private:
     int precision_;                            /**< Decimal precision for axis tick labels. */
     const char *type_unit_name_;               /**< Short Y-axis unit name (e.g. "packets"). */
 
+    bool time_as_epoch_;                       /**< true = Date/time axis ticker; false =  number axis ticker.  */
     QSharedPointer<QCPAxisTicker>         number_ticker_;   /**< Numeric axis ticker for relative time display. */
     QSharedPointer<QCPAxisTickerDateTime> datetime_ticker_; /**< Date/time axis ticker for time-of-day display. */
 
@@ -558,6 +568,15 @@ private:
      * @return true if the graph uses the AOT mode.
      */
     bool graphAsAOT(int row) const;
+    /**
+     * @brief Return a display filter built from the current graph filter and interval.
+     * @param time_as_epoch true if the graph settings is 'Time of day'.
+     * @param filter The graph filter.
+     * @param time_position The X position.
+     * @param interval The interval graph setings.
+     * @return The display filter to open a Distribution Dialog with.
+     */
+    QString buildDistributionFilter(bool time_as_epoch, QString filter, double time_position, int interval);
 
 
 private slots:
@@ -599,6 +618,16 @@ private slots:
      * @param event The mouse event.
      */
     void graphClicked(QMouseEvent *event);
+
+    /**
+     * @brief Handle a mouse double-click on the plot.
+     *
+     * For graphs handling such event, perform the appropriate action.
+     * Typically the Distinct graph will open the Distribution Dialog.
+     *
+     * @param event The mouse event.
+     */
+    void mouseDoubleClick(QMouseEvent *event);
 
     /**
      * @brief Handle mouse movement over the plot.

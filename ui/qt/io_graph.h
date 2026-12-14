@@ -43,6 +43,8 @@ static const value_string y_axis_packet_vs[] = {
     { IOG_ITEM_UNIT_CALC_AVERAGE, "AVG(Y Field)" },
     { IOG_ITEM_UNIT_CALC_THROUGHPUT, "THROUGHPUT(Y Field)" },
     { IOG_ITEM_UNIT_CALC_LOAD, "LOAD(Y Field)" },
+    { IOG_ITEM_UNIT_CALC_NSHANNON, "N-Shannon(Y Fields)" },
+    { IOG_ITEM_UNIT_CALC_DISTINCT, "DISTINCT(Y Fields)" },
     { 0, NULL }
 };
 
@@ -194,6 +196,12 @@ public:
     void setInterval(int interval);
 
     /**
+     * @brief Gets the time interval for data bucketing.
+     * @return The time interval.
+     */
+    int getInterval();
+
+    /**
      * @brief Determines the packet number closest to a specific timestamp.
      * @param ts The timestamp to search for.
      * @return The closest packet number.
@@ -223,12 +231,38 @@ public:
     int maxInterval() const { return cur_idx_; }
 
     /**
+     * @brief Retrieves the frozen index value.
+     * @return The frozen index value.
+     */
+    int maxFrozen() const { return frozen_upto_; }
+
+    /**
      * @brief Clears all cached plotting and tap data.
      */
     void clearAllData();
 
     /** The active moving average period. */
     unsigned int moving_avg_period_;
+
+    /**
+     * @brief Returns true if the distribution total packets number for a given interval could be retrieved.
+     * @param ts The timestamp where to look for the total.
+     * @param total The total number of packets found for this interval.
+     * @return true if the total value could be retrieved.
+     */
+    bool distributionTotalPacketsFromTime(double ts, guint32 *total) const;
+
+    /**
+     * @brief Returns the Top N list for a given timestamp.
+     * @param ts The timestamp where to look for the Top N.
+     * @return The list corresponding to the Top N elements, if applicable.
+     */
+    top_list_t *distributionTopListFromTime(double ts) const;
+
+    /**
+     * @brief Freeze all distribution intervals with a 1s margin tolerance.
+     */
+    void freezeClosedIntervals();
 
 public slots:
     /**
@@ -314,6 +348,22 @@ private:
     template<class DataMap> double maxValueFromGraphData(const DataMap& map);
 
     /**
+     * @brief Clears the distribution fields configuration.
+     */
+    void clearDistributionFields();
+
+    /**
+     * @brief Parse a list and store tokens in the distribution fields configuration.
+     * @param list The list to parse and split into tokens to build the configuration.
+     */
+    void parseDistributionFields(const QString &list);
+
+    /**
+     * @brief Freeze the distributions objects and update their related read-only storage.
+     */
+    void freezeDistributions();
+
+    /**
      * @brief Template function to scale values within a mapped data set.
      * @param map The map containing graph data.
      * @param scalar The integer scalar to multiply/divide by.
@@ -347,6 +397,9 @@ private:
     /** The header field index associated with the vu_field_. */
     int hf_index_;
 
+    /** The distribution configuration required for N-Shannon & similar operators. */
+    io_graph_distribution_cfg_t distribution_cfg_;
+
     /** The data bucketing interval. */
     int interval_;
 
@@ -367,6 +420,9 @@ private:
 
     /** The highest interval index currently populated with data. */
     int cur_idx_;
+
+    /** The highest interval index already in frozen state (for Distributions). */
+    int frozen_upto_;
 };
 
 #endif // IO_GRAPH_H

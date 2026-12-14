@@ -108,6 +108,7 @@ DIAG_ON(frame-larger-than=)
 #include "enabled_protocols_dialog.h"
 #include "decode_as_dialog.h"
 #include "dis_stream_dialog.h"
+#include "distribution_dialog.h"
 #include <ui/qt/widgets/display_filter_edit.h>
 #include "display_filter_expression_dialog.h"
 #include "dissector_tables_dialog.h"
@@ -3719,7 +3720,7 @@ static uat_field_t io_graph_packet_fields[] = {
     UAT_FLD_COLOR(io_graph, color, "Color", "Graph color (#RRGGBB)"),
     UAT_FLD_VS(io_graph, style, "Style", io_graph_style_vs, "Graph style (Line, Bars, etc.)"),
     UAT_FLD_VS(io_graph, yaxis, "Y Axis", y_axis_packet_vs, "Y Axis units"),
-    UAT_FLD_PROTO_FIELD(io_graph, yfield, "Y Field", "Apply calculations to this field"),
+    UAT_FLD_PROTO_FIELD_LIST(io_graph, yfield, "Y Field", "Apply calculations to this field"),
     UAT_FLD_SMA_PERIOD(io_graph, sma_period, "SMA Period", moving_avg_vs, "Simple moving average period"),
     UAT_FLD_DBL(io_graph, y_axis_factor, "Y Axis Factor", "Y Axis Factor"),
     UAT_FLD_BOOL_ENABLE(io_graph, asAOT, "Avg over Time", "Average over time interpretation"),
@@ -3763,6 +3764,7 @@ void WiresharkMainWindow::showIOGraphDialog(io_graph_item_unit_t value_units, QS
         iog_dialog->initialize(*this, io_graph_packet_fields, displayFilter, value_units, yfield, false, conv_filters);
         connect(iog_dialog, &IOGraphDialog::goToPacket, this, [=](int packet_num) {packet_list_->goToPacket(packet_num);});
         connect(this, &WiresharkMainWindow::reloadFields, iog_dialog, &IOGraphDialog::reloadFields);
+        connect(iog_dialog, &IOGraphDialog::openDistributionDialog, this, [this](QString keys, QString filter, bool tryUpdating) { openDistributionDialog(keys, filter, tryUpdating); });
     }
     if (iog_dialog->isMinimized()) {
         iog_dialog->showNormal();
@@ -3771,6 +3773,28 @@ void WiresharkMainWindow::showIOGraphDialog(io_graph_item_unit_t value_units, QS
     }
     iog_dialog->raise();
     iog_dialog->activateWindow();
+}
+
+void WiresharkMainWindow::openDistributionDialog(QString dist_keys, QString filter, bool refresh)
+{
+    DistributionDialog *dist_dialog;
+
+    /* if there's no previous dialog, open one */
+    if(refresh && !distribution_dialog_.isNull()) {
+        dist_dialog = distribution_dialog_;
+    }
+    else {
+        dist_dialog = new DistributionDialog(*this, capture_file_, dist_keys);
+        dist_dialog->setAttribute(Qt::WA_DeleteOnClose);
+
+        /* save the pointer for possible updates */
+        distribution_dialog_ = dist_dialog;
+    }
+
+    dist_dialog->update(filter);
+    dist_dialog->show();
+    dist_dialog->raise();
+    dist_dialog->activateWindow();
 }
 
 void WiresharkMainWindow::openIOGraph(bool filtered, QVector<uint> typed_conv_ids, QVector<QVariant> typed_conv_agg)

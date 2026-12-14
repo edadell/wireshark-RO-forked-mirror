@@ -497,8 +497,16 @@ THROUGHPUT(Y Field):::
 If the “Y Field” is a payload (as frame.len, ip.len, ipv6.plen..), this is the computed throughput based on this payload.
 The “Y Axis Factor” needs to be set accordingly to the payload unit to have a value expressed in bits unit (ex: ip.len being expressed as Bytes, set Y Axis Factor to 8).
 
+N-Shannon(Y Fields):::
+Computes the Normalized Shannon entropy for the distribution specified in the “Y Field”, for the current point.
+
+DISTINCT(Y Fields):::
+The number of distinct values (cardinality) in the corresponding distribution specified in the “Y Field”, for the current point.
+
 Y Field::
 The display filter field from which to extract values for the Y axis calculations listed above.
+When using N-Shannon or DISTINCT operators, it supports a list up to 4 fields separated by the ',' character.
+Refer to <<ChStatDistribution,Distribution Statistics>> for more information on how distributions are handled in Wireshark.
 
 SMA Period::
 Show a simple moving average of values over a specified period of intervals.

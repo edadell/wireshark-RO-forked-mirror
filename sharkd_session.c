@@ -4615,6 +4615,9 @@ struct sharkd_iograph
     uint32_t interval;
     bool aot;
 
+    // XXX - we either need hf_index or this distribution config - move to an UNION ?
+    io_graph_distribution_cfg_t distribution_cfg;
+
     /* result */
     int space_items;
     int num_items;
@@ -4642,6 +4645,10 @@ sharkd_iograph_packet(void *g, packet_info *pinfo, epan_dissect_t *edt, const vo
             int new_size = idx + 1024;
 
             graph->items = (io_graph_item_t *) g_realloc(graph->items, sizeof(io_graph_item_t) * new_size);
+
+            memset(&graph->items[graph->space_items], 0,
+                   (new_size - graph->space_items) * sizeof(io_graph_item_t));
+
             reset_io_graph_items(&graph->items[graph->space_items], new_size - graph->space_items, graph->hf_index);
 
             graph->space_items = new_size;
@@ -4655,7 +4662,7 @@ sharkd_iograph_packet(void *g, packet_info *pinfo, epan_dissect_t *edt, const vo
         graph->num_items = idx + 1;
     }
 
-    update_succeeded = update_io_graph_item(graph->items, idx, pinfo, edt, graph->hf_index, graph->calc_type, graph->interval);
+    update_succeeded = update_io_graph_item(graph->items, idx, pinfo, edt, graph->hf_index, graph->calc_type, graph->interval, &graph->distribution_cfg);
     /* XXX - TAP_PACKET_FAILED if the item couldn't be updated, with an error message? */
     return update_succeeded ? TAP_PACKET_REDRAW : TAP_PACKET_DONT_REDRAW;
 }
@@ -4745,6 +4752,8 @@ sharkd_session_process_iograph(char *buf, const jsmntok_t *tokens, int count)
         snprintf(tok_format_buf, sizeof(tok_format_buf), "filter%d", i);
         tok_filter = json_find_attr(buf, tokens, count, tok_format_buf);
 
+        bool is_distribution = false;
+
         if (!strcmp(tok_graph, "packets"))
             graph->calc_type = IOG_ITEM_UNIT_PACKETS;
         else if (!strcmp(tok_graph, "bytes"))
@@ -4767,6 +4776,14 @@ sharkd_session_process_iograph(char *buf, const jsmntok_t *tokens, int count)
             graph->calc_type = IOG_ITEM_UNIT_CALC_LOAD;
         else if (g_str_has_prefix(tok_graph, "throughput:"))
             graph->calc_type = IOG_ITEM_UNIT_CALC_THROUGHPUT;
+        else if (g_str_has_prefix(tok_graph, "n-shannon:")) {
+            graph->calc_type = IOG_ITEM_UNIT_CALC_NSHANNON;
+            is_distribution = true;
+            }
+        else if (g_str_has_prefix(tok_graph, "distinct:")) {
+            graph->calc_type = IOG_ITEM_UNIT_CALC_DISTINCT;
+            is_distribution = true;
+            }
         else
             break;
 
@@ -4774,12 +4791,82 @@ sharkd_session_process_iograph(char *buf, const jsmntok_t *tokens, int count)
         if (field_name)
             field_name = field_name + 1;
 
+        /* Reminder : Distributions need 2 important data structures for being managed by the IO Graph:
+         *   filter: typically a list of named fields separated by ",", up to 4 fields allowed (now)
+         *   io_graph_distribution_cfg_t: an array with the hf_indexes corresponding to these fields
+         * We are then building them here.
+         */
+        GString *dist_filter = NULL;
+        if(is_distribution) {
+            dist_filter = g_string_new("");
+
+            io_graph_distribution_cfg_t distribution_cfg;
+            distribution_cfg.hf_indexes = g_array_new(FALSE, FALSE, sizeof(int));
+
+            /* Maximum is 4 fields, so request 5 max and check if we really have 4 max.
+             * Note: per this definition, empty fields are counted as one.
+             */
+            gchar **dist_fields = g_strsplit(field_name, ",", 5);
+            if(g_strv_length(dist_fields) > 4) {
+
+                sharkd_json_error(
+                    rpcid, -32602, NULL,
+                    "More than 4 fields for a distribution is not supported"
+                );
+                g_strfreev(dist_fields);
+                g_string_free(dist_filter, TRUE);
+                goto cleanup;
+            }
+
+            // build the additional tap filter args, and the distribution configuration
+            for (guint j = 0; dist_fields[j] != NULL; j++) {
+
+                // trim and ignore "empty" strings
+                g_strstrip(dist_fields[j]);
+                if (dist_fields[j][0] == '\0') {
+                    continue;
+                }
+
+                graph->hf_index = -1;
+                graph->error = check_field_unit(dist_fields[j], &graph->hf_index, graph->calc_type, "Packets");
+                if (!graph->error) {
+                    if (j>0) {
+                        g_string_append(dist_filter, "&&");
+                        g_string_append(dist_filter, dist_fields[j]);
+                    }
+                    else {
+                        g_string_append(dist_filter, dist_fields[j]);
+                    }
+
+                    header_field_info* hfi = proto_registrar_get_byname(dist_fields[j]);
+                    if (hfi) {
+                        g_array_append_val(distribution_cfg.hf_indexes, hfi->id);
+                    }
+                    /* else : proto_registrar_get_byname() is already called by check_field_unit,
+                              so no need of a redundant error handling here */
+                }
+                else {
+                    sharkd_json_error(
+                            rpcid, -6001, NULL,
+                            "%s", graph->error->str
+                            );
+                    g_string_free(graph->error, TRUE);
+                    g_strfreev(dist_fields);
+                    g_string_free(dist_filter, TRUE);
+                    goto cleanup;
+                }
+            }
+            graph->distribution_cfg = distribution_cfg;
+            g_strfreev(dist_fields);
+        }
+        else {
+            graph->hf_index = -1;
+            graph->error = check_field_unit(field_name, &graph->hf_index, graph->calc_type, "Packets");
+        }
+
         /* io_graph_item now supports microseconds (and this parameter
          * is expected to be in microseconds.) */
         graph->interval = interval_us;
-
-        graph->hf_index = -1;
-        graph->error = check_field_unit(field_name, &graph->hf_index, graph->calc_type, "Packets");
 
         graph->space_items = 0; /* TODO, can avoid realloc()s in sharkd_iograph_packet() by calculating: capture_time / interval */
         graph->num_items = 0;
@@ -4794,8 +4881,19 @@ sharkd_session_process_iograph(char *buf, const jsmntok_t *tokens, int count)
             graph->aot = false;
         }
 
-        if (!graph->error)
-            graph->error = register_tap_listener("frame", graph, tok_filter, TL_REQUIRES_PROTO_TREE, NULL, sharkd_iograph_packet, NULL, NULL);
+        if (!graph->error) {
+            if(is_distribution) {
+                graph->error = register_tap_listener("frame", graph, dist_filter->str, TL_REQUIRES_PROTO_TREE, NULL, sharkd_iograph_packet, NULL, NULL);
+            }
+            else {
+                graph->error = register_tap_listener("frame", graph, tok_filter, TL_REQUIRES_PROTO_TREE, NULL, sharkd_iograph_packet, NULL, NULL);
+            }
+        }
+
+        if(dist_filter) {
+            g_string_free(dist_filter, TRUE);
+            dist_filter = NULL;
+        }
 
         if (graph->error)
         {
