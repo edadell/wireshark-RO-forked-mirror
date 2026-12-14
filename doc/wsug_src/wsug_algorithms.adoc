@@ -1,0 +1,105 @@
+// WSUG Appendix Algorithms
+
+[#AppAlgorithms]
+
+[appendix]
+== Statistical and Information Theoretic Algorithms
+
+This appendix provides the formal mathematical definitions, boundary conditions,
+and methodological guidelines for the multi-field cardinality and entropy
+operators implemented across Wireshark, Stratoshark, `tshark`, and `sharkd` 
+(specifically in <<ChStatDistribution>> and <<ChStatIOGraphs>>).
+
+=== Event Space and Composite Keys
+
+Given a capture subset filtered by an active display filter, an evaluation window
+(either a single time interval &#x0394;t in I/O Graphs or the entire capture in the
+Distribution Dialog) processes packet or event records containing up to _m_ named
+fields (_m_ &#x2208; {1, 2, 3, 4}).
+
+* *Composite tuple:* For each matching packet or event, the extracted values of the
+selected fields (_F_~1~, ..., _F_~_m_~) form an ordered composite key.
+* *Missing fields:* If any of the _m_ fields is absent from a packet or event, that
+packet or event is excluded from the distribution count for that tuple.
+* *Multi-value fields:* If a field occurs multiple times withing a single packet or
+event (e.g. encapsulation or tunneling protocols, ICMP error messages, or Wireshark
+named field such as ip.src,..), all valid combinations are evaluated.
+* *Frequencies:* Let _N_ denote the total number of calid composite key occurrences
+observed in the window, partitioned into _K_ distinct composite keys with strictly
+positive counts _n_~1~, .., _n_~_K_~ such that:
+
+[subs="quotes"] 
+----
+N = &#x2211; n~i~   for i = 1 to K
+----
+
+The empirical probability of the _i_-th distinct composite key is _p_~i~ = _n_~i~ / _N_.
+
+=== Cardinality (`Distinct`)
+
+The `Distinct` operator measures the empirical support size (cardinality) of the composite
+tuple within the evaluation window:
+
+[subs="quotes"]
+----
+Distinct(X) = K
+----
+
+* If _N_ = 0 (empty interval), `Distinct` evaluates to `0`.
+
+=== Normalized Shannon Entropy (`N-Shannon`)
+
+The normalized Shannon entropy measures the statistical dispersion of occurences across
+the _K_ observed composite keys, scaled to the unit interval.
+
+=== Mathematical Definition
+
+For _K_ > 1, the raw Shannon entropy _H_(_X_) (in bits) and its normalized counterpart
+_H_~norm~(_X_) are defined as:
+
+[subs="quotes"]
+----
+H(X) = -&#x2211; (p~i~ &#x00d7; log~2~(p~i~))   for i = 1 to K
+
+H~norm~(X) = H(X) / log~2~(K)
+----
+
+Equivalently, in factored count form (avoiding intermediate probability divisions):
+
+
+[subs="quotes"]
+----
+H~norm~(X) = (log~2~(N) - (1 / N) &#x00d7; &#x2211; (n~i~ &#x00d7; log~2~(n~i~))) / log~2~(K)   for i = 1 to K
+----
+
+==== Boundary Conditions and Numerical Precision
+
+* *Degenerate distribution (_K_ = 1):* When all _N_ occurrences share the exact same composite key,
+log~2~(1) = 0. By convention, _H_~norm~(_X_) is defined as `0.0` (zero dispersion).
+* *Empty window (_N_ = 0, _K_ = 0):* In the Distribution dialog, `N-Shannon` is reported as `0.0`.
+In I/O Graphs, empty intervals yield `0.0` (or no data point depending on graph rendering settings).
+* *Interpretation of bounds:*
+** _H_~norm~(_X_) &#x2192; `0.0`: Traffic is heavily concentrated on a single dominant composite key
+(e.g., a single file transfer or dominant flow).
+** _H_~norm~(_X_) = `1.0`: Uniform distribution where every observed composite key occurs with equal
+frequency (_n_~1~ = _n_~2~ = ... = _n_~_K_~ = _N_ / _K_), typical of horizontal/vertical scans,
+DGA queries or round-robin load balancing.
+* *Floating-point precision:* All accumulators and logarithmic evaluations use IEEE 754 double-precision
+(`64-bit`) floating-point arithmetic.
+* *Cross-tool determinism:* Wireshark, Stratoshark, `tshark -z io,stat` and `sharkd` share identical
+mathematical definitions and boundary conventions, ensuring bit-consistent reproducibility between
+interactive GUI exploration and automated batch pipelines.
+
+=== Methodological Guidelines: Directional Filtering
+
+When evaluating composite tuples combining an initiator identifier and a target port or resource (such
+as `ip.src, tcp.dstport`), unconditioned bidirectional captures mix two opposing statistical regimes:
+
+* *Forward traffic (client-to-service):* High client address diversity paired with a concentrated set
+of well-known service ports (`80`, `443`, `53`).
+* *Return traffic (service-to-client):* Concentrated server source address paired with pseudo-random
+client high or ephemeral destination ports (typically higher or equal than 1024).
+
+Without a directional display filter, the near-uniform distribution of high (or ephemeral) ports in
+return traffic artificially inflates both `Distinct` counts and `N-Shannon` entropy towards `1.0`,
+masking service-level anomalies.

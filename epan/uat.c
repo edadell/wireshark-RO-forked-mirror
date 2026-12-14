@@ -346,6 +346,7 @@ char *uat_fld_tostr(void *rec, uat_field_t *f) {
         case PT_TXTMOD_DIRECTORYNAME:
         case PT_TXTMOD_DISPLAY_FILTER:
         case PT_TXTMOD_PROTO_FIELD:
+        case PT_TXTMOD_PROTO_FIELD_LIST:
         case PT_TXTMOD_COLOR:
         case PT_TXTMOD_STRING:
         case PT_TXTMOD_DISSECTOR:
@@ -398,6 +399,7 @@ static void putfld(FILE* fp, void* rec, uat_field_t* f) {
         case PT_TXTMOD_DIRECTORYNAME:
         case PT_TXTMOD_DISPLAY_FILTER:
         case PT_TXTMOD_PROTO_FIELD:
+        case PT_TXTMOD_PROTO_FIELD_LIST:
         case PT_TXTMOD_COLOR:
         case PT_TXTMOD_STRING:
         case PT_TXTMOD_DISSECTOR:
@@ -1168,6 +1170,28 @@ bool uat_fld_chk_field(void* u1 _U_, const char* strptr, unsigned len, const voi
         *err = NULL;
         return true;
     }
+}
+
+/* returns true if all the fields of a list are known. Based on uat_fld_chk_field() */
+bool uat_fld_chk_field_list(void* u1 _U_, const char* strptr, unsigned len, const void* u2 _U_, const void* u3 _U_, char** err) {
+    if (len) {
+        char** names = g_strsplit(strptr, ",", 0);
+
+        /* check all tokens, empty ones are ignored, and stop on first error */
+        for (int i = 0; names[i] != NULL; i++) {
+            if (g_strcmp0(names[i], "") > 0) {
+                if(!uat_fld_chk_field(u1, names[i], len, u2, u3, err)) {
+                    g_strfreev(names);
+                    return false;
+                }
+            }
+        }
+        g_strfreev(names);
+    }
+
+    /* reached when all names are registered or the list is empty */
+    *err = NULL;
+    return true;
 }
 
 static bool uat_fld_chk_num_check_result(bool result, const char* strn, char** err) {

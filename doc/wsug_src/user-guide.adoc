@@ -59,6 +59,8 @@ include::wsug_protocols.adoc[]
 
 include::wsug_tools.adoc[]
 
+include::wsug_algorithms.adoc[]
+
 // License
 
 include::../common_src/gpl_appendix.adoc[]
